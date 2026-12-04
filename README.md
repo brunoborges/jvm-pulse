@@ -230,6 +230,7 @@ You can also ask Copilot to call **`jvm_pulse_ingest`** with an existing
 ## Layout
 
 ```
+extension.json       declarative canvas + tool manifest for lazy extension discovery
 extension.mjs        wiring: canvas, HTTP server, SSE, actions, jvm_pulse_ingest tool
 lib/pipeline.mjs     analyzeArtifacts(): GC/JFR analysis of provided artifacts (shared by both)
 lib/jbang.mjs        jbang bootstrap: use native jbang or lazily download via the JDK
