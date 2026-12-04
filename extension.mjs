@@ -15,6 +15,7 @@ import { tmpdir } from "node:os";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { joinSession, createCanvas, CanvasError } from "@github/copilot-sdk/extension";
+import manifest from "./extension.json" with { type: "json" };
 import { analyzeArtifacts, loadLatest, loadRun, listRuns, readArtifact, configureWorkspace, TOOL_PATHS } from "./lib/pipeline.mjs";
 import { buildAnalysisPrompt, buildRunPrompt } from "./lib/prompt.mjs";
 
@@ -314,70 +315,52 @@ async function startServer() {
 }
 
 // --- Canvas declaration -----------------------------------------------------
+const [canvasDeclaration] = manifest.canvases;
+const [ingestToolDeclaration] = manifest.tools;
+
+const actionHandlers = {
+    run_analysis: async (ctx) => requestRun(ctx.input || {}),
+    analyze_with_copilot: async () => {
+        try {
+            return await sendToCopilot();
+        } catch (err) {
+            throw new CanvasError("no_analysis", String(err?.message || err));
+        }
+    },
+    load_results: async () => {
+        const report = runState.lastReport ?? (await loadLatest());
+        if (!report) throw new CanvasError("not_found", "No saved analysis yet. Run an analysis first.");
+        return {
+            runId: report.runId,
+            generatedAt: report.generatedAt,
+            label: report.label ?? null,
+            command: report.command ?? null,
+            gc: report.gc?.summary ?? null,
+            gcConfig: report.gcConfig ?? null,
+            jfrAvailable: report.jfr?.available ?? false,
+            jfrError: report.jfr?.error ?? null,
+            jfrWarnings: report.jfr?.warnings ?? [],
+            signals: report.jfr ? {
+                contention: report.jfr.contention?.available ? { count: report.jfr.contention.count, totalMs: report.jfr.contention.totalMs, maxMs: report.jfr.contention.maxMs } : null,
+                safepoints: report.jfr.safepoints?.available ? { count: report.jfr.safepoints.count, totalMs: report.jfr.safepoints.totalMs, maxMs: report.jfr.safepoints.maxMs } : null,
+                exceptions: report.jfr.exceptions?.available ? { total: report.jfr.exceptions.total, errors: report.jfr.exceptions.errors } : null,
+                threads: report.jfr.threads?.available ? { peak: report.jfr.threads.peak, current: report.jfr.threads.current } : null,
+                io: report.jfr.io?.available ? true : null,
+            } : null,
+        };
+    },
+    tool_status: async () => ({ ...TOOL_PATHS }),
+};
+
 sessionRef = await joinSession({
     canvases: [
         createCanvas({
-            id: "jvm-pulse",
-            displayName: "JVM Pulse",
-            description: "Profile any Java project: Copilot runs its workload with GC logging + JFR, then GCToolkit/JFR analysis is visualized here.",
-            inputSchema: { type: "object", properties: {}, additionalProperties: true },
-            actions: [
-                {
-                    name: "run_analysis",
-                    description: "Ask Copilot to build and run this project's workload with GC logging + JFR enabled (detecting the build tool and JDK), then ingest the results via the jvm_pulse_ingest tool. Does not run anything itself — it injects a request into the session.",
-                    inputSchema: {
-                        type: "object",
-                        properties: {
-                            hint: { type: "string", description: "Optional guidance on what workload to run (e.g. 'run the JMH benchmark in module X', 'run mvn verify')." },
-                            jfrMaxSizeMb: { type: "integer", description: "Max JFR recording size in MB (default 100)." },
-                        },
-                        additionalProperties: false,
-                    },
-                    handler: async (ctx) => requestRun(ctx.input || {}),
-                },
-                {
-                    name: "analyze_with_copilot",
-                    description: "Send the latest GC/JFR analysis to the Copilot session for AI review, producing JVM tuning and code-optimization recommendations grounded in the run's metrics.",
-                    handler: async () => {
-                        try {
-                            return await sendToCopilot();
-                        } catch (err) {
-                            throw new CanvasError("no_analysis", String(err?.message || err));
-                        }
-                    },
-                },
-                {
-                    name: "load_results",
-                    description: "Load the most recent saved analysis and return its summary without re-running the workload.",
-                    handler: async () => {
-                        const report = runState.lastReport ?? (await loadLatest());
-                        if (!report) throw new CanvasError("not_found", "No saved analysis yet. Run an analysis first.");
-                        return {
-                            runId: report.runId,
-                            generatedAt: report.generatedAt,
-                            label: report.label ?? null,
-                            command: report.command ?? null,
-                            gc: report.gc?.summary ?? null,
-                            gcConfig: report.gcConfig ?? null,
-                            jfrAvailable: report.jfr?.available ?? false,
-                            jfrError: report.jfr?.error ?? null,
-                            jfrWarnings: report.jfr?.warnings ?? [],
-                            signals: report.jfr ? {
-                                contention: report.jfr.contention?.available ? { count: report.jfr.contention.count, totalMs: report.jfr.contention.totalMs, maxMs: report.jfr.contention.maxMs } : null,
-                                safepoints: report.jfr.safepoints?.available ? { count: report.jfr.safepoints.count, totalMs: report.jfr.safepoints.totalMs, maxMs: report.jfr.safepoints.maxMs } : null,
-                                exceptions: report.jfr.exceptions?.available ? { total: report.jfr.exceptions.total, errors: report.jfr.exceptions.errors } : null,
-                                threads: report.jfr.threads?.available ? { peak: report.jfr.threads.peak, current: report.jfr.threads.current } : null,
-                                io: report.jfr.io?.available ? true : null,
-                            } : null,
-                        };
-                    },
-                },
-                {
-                    name: "tool_status",
-                    description: "Report the resolved paths of the jbang and jfr tools used by the analyzer.",
-                    handler: async () => ({ ...TOOL_PATHS }),
-                },
-            ],
+            ...canvasDeclaration,
+            actions: canvasDeclaration.actions.map((action) => {
+                const handler = actionHandlers[action.name];
+                if (!handler) throw new Error(`Missing handler for declared canvas action: ${action.name}`);
+                return { ...action, handler };
+            }),
             open: async (ctx) => {
                 let entry = servers.get(ctx.instanceId);
                 if (!entry) {
@@ -397,22 +380,7 @@ sessionRef = await joinSession({
     ],
     tools: [
         {
-            name: "jvm_pulse_ingest",
-            description:
-                "Ingest a GC log (and optional JFR recording) produced by a Java workload, analyze them with Microsoft GCToolkit + the jfr CLI, and visualize the results in the JVM Pulse canvas. Call this after you have run a workload with GC logging + JFR enabled. Paths must point to files on disk.",
-            parameters: {
-                type: "object",
-                properties: {
-                    gcLogPath: { type: "string", description: "Absolute path to the GC log file (unified -Xlog:gc* output or JDK 8 -Xloggc output)." },
-                    jfrPath: { type: "string", description: "Absolute path to the .jfr flight recording, if one was produced. Optional but strongly recommended." },
-                    sourcePath: { type: "string", description: "Absolute path to the workload's source-code folder. Optional; enables source-grounded AI recommendations." },
-                    label: { type: "string", description: "Short human-readable description of the workload and notable JVM flags (e.g. 'JMH io-bench, -Xmx512m G1')." },
-                    command: { type: "string", description: "The exact command used to launch the workload, including all JVM flags (e.g. 'java -Xmx512m -XX:+UseG1GC -Xlog:gc*:file=gc.log ... -jar app.jar'). Recorded verbatim so the user can see and compare the flags used across runs." },
-                },
-                required: ["gcLogPath"],
-                additionalProperties: false,
-            },
-            skipPermission: true,
+            ...ingestToolDeclaration,
             handler: async (args) => {
                 const resolveArg = (p) => (p && !isAbsolute(p) && sessionRef?.workspacePath ? join(sessionRef.workspacePath, p) : p);
                 const gcLogPath = resolveArg(args?.gcLogPath);
